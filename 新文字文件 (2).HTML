@@ -1,0 +1,575 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>群豐電線電纜 - 專業點檢管理系統 (三語並列版)</title>
+    <!-- 核心庫 -->
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/lucide@latest"></script>
+    
+    <!-- Firebase Compat SDKs -->
+    <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-auth-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore-compat.js"></script>
+
+    <style>
+        body { 
+            background: linear-gradient(135deg, #020617 0%, #0f172a 100%); 
+            background-attachment: fixed;
+            color: #e5e7eb; 
+            font-family: system-ui, -apple-system, sans-serif; 
+            margin: 0;
+            min-height: 100vh;
+        }
+        .glass-panel { 
+            background: rgba(15, 23, 42, 0.85); 
+            backdrop-filter: blur(16px); 
+            border: 1px solid rgba(255,255,255,0.1); 
+        }
+        .gold-gradient { 
+            background: linear-gradient(135deg, #BF953F, #FCF6BA, #B38728, #FBF5B7, #AA771C); 
+            -webkit-background-clip: text; 
+            -webkit-text-fill-color: transparent; 
+        }
+        .check-card { 
+            transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1); 
+            border-left: 5px solid transparent; 
+            box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.4);
+        }
+        .check-card.active-pass { border-left-color: #10b981; background: rgba(16, 185, 129, 0.08); }
+        .check-card.active-fail { border-left-color: #ef4444; background: rgba(239, 68, 68, 0.08); }
+        
+        .violator-input {
+            background: rgba(0, 0, 0, 0.3);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            transition: all 0.2s;
+        }
+        .violator-input:focus:not(:disabled) {
+            background: rgba(0, 0, 0, 0.5);
+            border-color: #3b82f6;
+            outline: none;
+        }
+        .violator-error {
+            border-color: rgba(239, 68, 68, 0.5);
+            background: rgba(239, 68, 68, 0.05);
+        }
+        .violator-disabled {
+            opacity: 0.3;
+            cursor: not-allowed;
+            background: rgba(255, 255, 255, 0.05);
+            border-color: transparent;
+        }
+
+        ::-webkit-scrollbar { width: 5px; }
+        ::-webkit-scrollbar-thumb { background: #ea580c; border-radius: 10px; }
+        
+        .animate-pop { animation: pop 0.3s ease-out; }
+        @keyframes pop { from { transform: scale(0.95); opacity: 0; } to { transform: scale(1); opacity: 1; } }
+        
+        .icon-container { min-width: 24px; min-height: 24px; display: inline-flex; align-items: center; justify-content: center; }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef, useCallback, useMemo } = React;
+
+        // --- 穩定圖示組件 ---
+        const Icon = React.memo(({ name, size = 20, className = "" }) => {
+            const iconRef = useRef(null);
+            useEffect(() => {
+                if (iconRef.current && window.lucide) {
+                    const kebabName = name.replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase();
+                    const container = iconRef.current;
+                    container.innerHTML = `<i data-lucide="${kebabName}"></i>`;
+                    window.lucide.createIcons({
+                        root: container,
+                        attrs: { width: size, height: size, class: className, 'stroke-width': 2.5 }
+                    });
+                }
+            }, [name, size, className]);
+            return <span ref={iconRef} className={`icon-container ${className}`}></span>;
+        });
+
+        // --- Firebase 初始化與變數防錯處理 ---
+        let firebaseApp, auth, db;
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'copper-wire-checklist';
+        
+        try {
+            // 檢查是否存在配置，否則使用空物件避免報錯
+            const configText = typeof __firebase_config !== 'undefined' ? __firebase_config : '{}';
+            const firebaseConfig = JSON.parse(configText);
+            
+            if (firebaseConfig.apiKey) {
+                if (!firebase.apps.length) firebase.initializeApp(firebaseConfig);
+                auth = firebase.auth();
+                db = firebase.firestore();
+            }
+        } catch (e) {
+            console.warn("Firebase config not found or invalid. Running in offline mode.");
+        }
+
+        const ADMIN_PASSWORD = "8888";
+
+        const DEFAULT_ITEMS = [
+            { id: 1, zh: '操作人員是否正確佩戴防護眼鏡與護耳器', vi: 'Người vận hành có đeo kính bảo hộ và nút bịt tai đúng cách không', id_lang: 'Apakah operator memakai kacamata pelindung dan pelindung telinga dengan benar' },
+            { id: 2, zh: '機台轉動區域之安全護罩是否確實關閉', vi: 'Nắp che an toàn của khu vực xoay máy đã được đóng chặt chưa', id_lang: 'Apakah pelindung keselamatan di area putar mesin sudah tertutup rapat' }
+        ];
+
+        function App() {
+            const [user, setUser] = useState(null);
+            const [responses, setResponses] = useState({});
+            const [inspector, setInspector] = useState('');
+            const [isSubmitting, setIsSubmitting] = useState(false);
+            const [history, setHistory] = useState([]);
+            const [checkItems, setCheckItems] = useState(DEFAULT_ITEMS);
+            const [showSuccessModal, setShowSuccessModal] = useState(false);
+            const [lastReportText, setLastReportText] = useState('');
+            const [showSettings, setShowSettings] = useState(false);
+            const [isUnlocked, setIsUnlocked] = useState(false);
+            const [passwordInput, setPasswordInput] = useState('');
+            const [apiKey, setApiKey] = useState('');
+            const [newItemZh, setNewItemZh] = useState('');
+            const [isTranslating, setIsTranslating] = useState(false);
+            const [copyFeedback, setCopyFeedback] = useState(false);
+            const [lang, setLang] = useState('zh');
+
+            const today = useMemo(() => {
+                const now = new Date();
+                return now.toLocaleDateString('zh-TW', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' });
+            }, []);
+
+            // 1. 認證
+            useEffect(() => {
+                if (!auth) return;
+                const initAuth = async () => {
+                    try {
+                        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                            await auth.signInWithCustomToken(__initial_auth_token);
+                        } else {
+                            await auth.signInAnonymously();
+                        }
+                    } catch (err) { console.error("Auth Error:", err); }
+                };
+                initAuth();
+                const unsubscribe = auth.onAuthStateChanged(setUser);
+                return () => unsubscribe();
+            }, []);
+
+            // 2. 監聽配置與數據
+            useEffect(() => {
+                if (!db || !user) return;
+                const configRef = db.collection('artifacts').doc(appId).collection('public').doc('data');
+                const unsubItems = configRef.onSnapshot((doc) => {
+                    if (doc.exists && doc.data().checkItems) {
+                        setCheckItems(doc.data().checkItems);
+                    } else {
+                        configRef.set({ checkItems: DEFAULT_ITEMS }, { merge: true });
+                    }
+                });
+
+                const submissionsRef = db.collection('artifacts').doc(appId).collection('public').doc('data').collection('submissions');
+                const unsubHistory = submissionsRef.onSnapshot((snapshot) => {
+                    const data = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                    setHistory(data.sort((a, b) => b.timestamp - a.timestamp));
+                });
+
+                return () => { unsubItems(); unsubHistory(); };
+            }, [user]);
+
+            const verifyPassword = () => {
+                if (passwordInput === ADMIN_PASSWORD) {
+                    setIsUnlocked(true);
+                    setPasswordInput('');
+                } else {
+                    alert("密碼錯誤！\nMật khẩu sai!\nKata sandi salah!");
+                    setPasswordInput('');
+                }
+            };
+
+            const saveItemsToCloud = async (newList) => {
+                if (!db) return;
+                const configRef = db.collection('artifacts').doc(appId).collection('public').doc('data');
+                await configRef.update({ checkItems: newList });
+            };
+
+            const addItem = async () => {
+                if (!newItemZh.trim()) return;
+                let newItem = { id: Date.now(), zh: newItemZh, vi: '', id_lang: '' };
+                
+                if (apiKey) {
+                    setIsTranslating(true);
+                    try {
+                        const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+                        const prompt = `你是一位專業的銅線加工廠翻譯。請將繁體中文翻譯為越南文與印尼文。JSON 格式: {"vi": "...", "id": "..."}。文字： "${newItemZh}"`;
+                        const res = await fetch(url, { 
+                            method: 'POST', 
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ 
+                                contents: [{ parts: [{ text: prompt }] }],
+                                generationConfig: { responseMimeType: "application/json", temperature: 0.1 } 
+                            }) 
+                        });
+                        const data = await res.json();
+                        if (data?.candidates?.[0]?.content?.parts?.[0]?.text) {
+                            const trans = JSON.parse(data.candidates[0].content.parts[0].text);
+                            newItem.vi = trans.vi || '';
+                            newItem.id_lang = trans.id || '';
+                        }
+                    } catch (e) { console.error("Translate error", e); }
+                    setIsTranslating(false);
+                }
+                const newList = [...checkItems, newItem];
+                setCheckItems(newList);
+                setNewItemZh('');
+                if (db) await saveItemsToCloud(newList);
+            };
+
+            const removeItem = async (id) => {
+                const newList = checkItems.filter(item => item.id !== id);
+                setCheckItems(newList);
+                if (db) await saveItemsToCloud(newList);
+            };
+
+            const generateReportText = (inspectorName, currentResponses) => {
+                let report = `【點檢報告 - 群豐電線電纜】\n`;
+                report += `人員：${inspectorName}\n`;
+                report += `時間：${new Date().toLocaleDateString()} ${new Date().toLocaleTimeString()}\n`;
+                report += `--------------------------\n`;
+                checkItems.forEach((item, idx) => {
+                    const res = currentResponses[item.id] || {};
+                    const status = res.status === 'PASS' ? '✅ 正常 (PASS)' : `❌ 異常 (FAIL)${res.violator ? ` [違規者：${res.violator}]` : ' [未註記]'}`;
+                    report += `${idx + 1}. ${item.zh}\n   結果：${status}\n`;
+                });
+                const hasIssue = Object.values(currentResponses).some(v => v.status === 'FAIL');
+                report += `--------------------------\n`;
+                report += `判定：${hasIssue ? '⚠️ 有異常項，請追蹤改善。' : '✅ 全數正常'}`;
+                return report;
+            };
+
+            const handleSubmit = async (e) => {
+                e.preventDefault();
+                if (!inspector) { alert("請輸入姓名！\nNhập tên!\nMasukkan nama!"); return; }
+                if (Object.keys(responses).length < checkItems.length) { alert("請完成點檢！\nHoàn thành kiểm tra!\nSelesaikan inspeksi!"); return; }
+
+                setIsSubmitting(true);
+                try {
+                    const reportText = generateReportText(inspector, responses);
+                    if (db) {
+                        const submissionsRef = db.collection('artifacts').doc(appId).collection('public').doc('data').collection('submissions');
+                        await submissionsRef.add({
+                            inspector,
+                            responses,
+                            timestamp: Date.now(),
+                            dateString: new Date().toLocaleDateString(),
+                            timeString: new Date().toLocaleTimeString(),
+                            userId: user?.uid || 'local-user'
+                        });
+                    }
+
+                    setLastReportText(reportText);
+                    setShowSuccessModal(true);
+                    setResponses({});
+                    setInspector('');
+                } catch (err) { 
+                    alert("提交至雲端失敗，但您可以點擊複製報告留存。");
+                    setLastReportText(generateReportText(inspector, responses));
+                    setShowSuccessModal(true);
+                }
+                finally { setIsSubmitting(false); }
+            };
+
+            const copyToClipboard = () => {
+                const textArea = document.createElement("textarea");
+                textArea.value = lastReportText;
+                document.body.appendChild(textArea);
+                textArea.select();
+                try {
+                    document.execCommand('copy');
+                    setCopyFeedback(true);
+                    setTimeout(() => setCopyFeedback(false), 2000);
+                } catch (err) { alert("複製失敗"); }
+                document.body.removeChild(textArea);
+            };
+
+            const downloadTxtFile = () => {
+                const element = document.createElement("a");
+                const file = new Blob([lastReportText], {type: 'text/plain'});
+                element.href = URL.createObjectURL(file);
+                element.download = `點檢報告_${new Date().getTime()}.txt`;
+                document.body.appendChild(element);
+                element.click();
+            };
+
+            const toggleCheck = (itemId, status) => {
+                setResponses(prev => {
+                    const currentItem = prev[itemId] || { status: null, violator: '' };
+                    const newViolator = (status === 'PASS') ? '' : currentItem.violator;
+                    return { ...prev, [itemId]: { ...currentItem, status, violator: newViolator } };
+                });
+            };
+
+            const handleViolatorChange = (itemId, val) => {
+                setResponses(prev => ({ ...prev, [itemId]: { ...prev[itemId], violator: val } }));
+            };
+
+            // 如果是在本地環境（無 db），依然顯示介面
+            const isLoading = auth && !user;
+
+            if (isLoading) return <div className="flex items-center justify-center h-screen italic text-zinc-500 font-bold tracking-widest animate-pulse text-center p-10">系統連線中...<br/>Connecting...<br/>Sedang memuat...</div>;
+
+            return (
+                <div className="max-w-md mx-auto min-h-screen pb-32">
+                    {/* Header */}
+                    <header className="p-6 sticky top-0 z-50 glass-panel border-b border-white/10 shadow-xl rounded-b-[2rem]">
+                        <div className="flex justify-between items-start mb-6">
+                            <div>
+                                <h1 className="text-3xl font-black uppercase gold-gradient tracking-tighter leading-none">群豐電線電纜</h1>
+                                <p className="text-[12px] text-blue-400/80 font-bold tracking-[0.2em] uppercase mt-2 italic">Professional Inspection</p>
+                                <div className="mt-5 flex items-center gap-2 text-orange-400 font-bold text-sm bg-orange-400/10 px-4 py-2 rounded-full border border-orange-400/20 w-fit">
+                                    <Icon name="Calendar" size={18} /> {today}
+                                </div>
+                            </div>
+                            <div className="flex flex-col items-end gap-3">
+                                <button onClick={() => setShowSettings(true)} className="p-3 bg-slate-800 rounded-2xl text-zinc-400 hover:text-white border border-white/10 transition-all shadow-xl active:scale-90">
+                                    <Icon name={isUnlocked ? "Unlock" : "Lock"} size={22} className={isUnlocked ? "text-green-400" : ""} />
+                                </button>
+                            </div>
+                        </div>
+                        
+                        <div className="relative group">
+                            <input 
+                                type="text"
+                                placeholder="點檢姓名 / Người kiểm tra / Nama Pemeriksa"
+                                className="w-full bg-slate-950/50 border border-white/10 rounded-[1.5rem] px-6 py-5 text-[15px] font-bold focus:border-orange-500 outline-none transition-all pl-14 text-white shadow-inner"
+                                value={inspector}
+                                onChange={(e) => setInspector(e.target.value)}
+                            />
+                            <div className="absolute left-5 top-5.5 text-slate-500 group-focus-within:text-orange-500 transition-colors"><Icon name="User" size={24} /></div>
+                        </div>
+                    </header>
+
+                    {/* 管理設定視窗 */}
+                    {showSettings && (
+                        <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 backdrop-blur-md bg-black/60">
+                            <div className="bg-slate-900 w-full max-w-sm rounded-[2.5rem] p-8 border border-white/10 shadow-2xl animate-pop max-h-[85vh] overflow-y-auto">
+                                <div className="flex justify-between items-center mb-8">
+                                    <div className="space-y-1">
+                                        <h3 className="text-xl font-black text-white flex items-center gap-3"><Icon name="Settings2" className="text-orange-500" /> 系統管理</h3>
+                                        <p className="text-[10px] text-slate-500 font-bold uppercase ml-9 italic">System Management / Quản lý</p>
+                                    </div>
+                                    <button onClick={() => { setShowSettings(false); setIsUnlocked(false); }} className="text-slate-500 hover:text-white p-1"><Icon name="X" size={28}/></button>
+                                </div>
+                                {!isUnlocked ? (
+                                    <div className="space-y-6">
+                                        <div className="space-y-4">
+                                            <div className="space-y-1">
+                                                <label className="text-[11px] font-black text-slate-500 uppercase tracking-widest ml-1">管理密碼 / Mật khẩu / Sandi Admin</label>
+                                            </div>
+                                            <div className="flex gap-2">
+                                                <input type="password" title="密碼" className="flex-1 bg-black border border-white/10 rounded-2xl px-5 py-4 text-sm text-white outline-none focus:border-orange-500 shadow-inner" value={passwordInput} onChange={e => setPasswordInput(e.target.value)} onKeyDown={e => e.key === 'Enter' && verifyPassword()} placeholder="Password" />
+                                                <button onClick={verifyPassword} className="bg-orange-600 px-6 rounded-2xl text-white font-black active:scale-95 transition-all text-xs">確認/Ok</button>
+                                            </div>
+                                        </div>
+                                    </div>
+                                ) : (
+                                    <div className="space-y-8 animate-pop">
+                                        <div className="bg-black/40 p-5 rounded-3xl space-y-4 border border-white/5 shadow-inner">
+                                            <div className="flex justify-between items-center px-1">
+                                                <label className="text-[11px] font-black text-orange-500 uppercase tracking-widest flex items-center gap-2">Gemini API Key</label>
+                                                <a href="https://aistudio.google.com/app/apikey" target="_blank" className="text-[11px] text-orange-400 font-bold border-b border-orange-500/30">獲取/Get →</a>
+                                            </div>
+                                            <input type="password" title="API Key" value={apiKey} onChange={e => setApiKey(e.target.value)} className="w-full bg-zinc-800/50 border border-white/5 rounded-xl px-5 py-4 text-xs text-white focus:border-orange-600 outline-none" placeholder="輸入 API 金鑰" />
+                                        </div>
+                                        <div className="space-y-4">
+                                            <p className="text-xs font-black text-slate-400 uppercase tracking-widest px-1">清單管理 / Quản lý / Manajemen</p>
+                                            <div className="space-y-3">
+                                                {checkItems.map((item, i) => (
+                                                    <div key={item.id} className="flex justify-between items-center bg-slate-800/80 p-5 rounded-[1.5rem] border border-white/5 group transition-all hover:bg-slate-800">
+                                                        <span className="text-sm font-bold truncate mr-2 text-zinc-200">{i+1}. {item.zh}</span>
+                                                        <button onClick={() => removeItem(item.id)} className="text-slate-600 hover:text-red-500 p-2 bg-zinc-950 rounded-xl transition-colors"><Icon name="Trash2" size={18} /></button>
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        </div>
+                                        <div className="pt-6 border-t border-white/10 space-y-4">
+                                            <p className="text-xs font-black text-slate-400 uppercase tracking-widest ml-1">新增項目 / Thêm / Tambah</p>
+                                            <div className="flex gap-2">
+                                                <input type="text" placeholder="事項內容(繁中)" className="flex-1 bg-black border border-white/10 rounded-2xl px-5 py-5 text-sm text-white outline-none focus:border-orange-500 shadow-inner" value={newItemZh} onChange={e => setNewItemZh(e.target.value)} />
+                                                <button onClick={addItem} disabled={isTranslating} className="bg-orange-600 p-5 rounded-2xl text-white active:scale-90 transition-all shadow-lg">
+                                                    {isTranslating ? <Icon name="Loader2" className="animate-spin" /> : <Icon name="PlusCircle" size={24} />}
+                                                </button>
+                                            </div>
+                                        </div>
+                                        <button onClick={() => setIsUnlocked(false)} className="w-full py-5 bg-slate-800 text-slate-400 font-black rounded-2xl border border-white/5 text-xs">退出模式 / Exit / Keluar</button>
+                                    </div>
+                                )}
+                                <button onClick={() => { setShowSettings(false); setIsUnlocked(false); }} className="w-full mt-5 py-5 bg-white text-black font-black rounded-2xl shadow-xl text-xs">關閉視窗 / Close / Tutup</button>
+                            </div>
+                        </div>
+                    )}
+
+                    {/* 成功提交視窗 */}
+                    {showSuccessModal && (
+                        <div className="fixed inset-0 z-[200] flex items-center justify-center p-6 backdrop-blur-2xl bg-black/80">
+                            <div className="bg-slate-900 w-full max-w-sm rounded-[3rem] p-10 border border-green-500/30 shadow-[0_0_50px_rgba(16,185,129,0.2)] animate-pop text-center">
+                                <div className="w-24 h-24 bg-green-600 rounded-full flex items-center justify-center mx-auto mb-6 shadow-lg shadow-green-600/40">
+                                    <Icon name="CheckCircle2" size={48} className="text-white" />
+                                </div>
+                                <div className="mb-8 space-y-1">
+                                    <h2 className="text-2xl font-black text-white italic uppercase tracking-tighter">Submit Success!</h2>
+                                    <p className="text-xs text-green-400 font-bold uppercase tracking-widest">提交成功 / Thành công / Berhasil</p>
+                                </div>
+                                
+                                <div className="space-y-4">
+                                    <button onClick={copyToClipboard} className="w-full py-5 bg-blue-600 text-white font-black rounded-2xl flex flex-col items-center justify-center gap-1 shadow-xl active:scale-95 transition-all">
+                                        <div className="flex items-center gap-2">
+                                            <Icon name={copyFeedback ? "Check" : "Copy"} size={22} /> 
+                                            <span className="text-base">{copyFeedback ? "已複製成功！" : "複製報告 / Sao chép"}</span>
+                                        </div>
+                                        <span className="text-[10px] opacity-70 font-bold uppercase">Copy Report / Salin Laporan</span>
+                                    </button>
+                                    <button onClick={downloadTxtFile} className="w-full py-5 bg-slate-800 text-white font-black rounded-2xl flex flex-col items-center justify-center gap-1 border border-white/10 active:scale-95 transition-all">
+                                        <div className="flex items-center gap-2">
+                                            <Icon name="Download" size={22} /> 
+                                            <span className="text-base">下載文字檔 / Tải tệp</span>
+                                        </div>
+                                        <span className="text-[10px] opacity-70 font-bold uppercase">Download TXT / Unduh File</span>
+                                    </button>
+                                    <button onClick={() => setShowSuccessModal(false)} className="w-full py-4 text-zinc-500 font-black mt-4 text-xs">返回首頁 / Back / Kembali</button>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+
+                    {/* Main Checklist Area */}
+                    <main className="p-4 space-y-6">
+                        {checkItems.map((item, idx) => {
+                            const res = responses[item.id] || { status: null, violator: '' };
+                            const isFail = res.status === 'FAIL';
+                            const isPass = res.status === 'PASS';
+                            
+                            return (
+                                <div key={item.id} className={`glass-panel p-7 rounded-[2.5rem] check-card shadow-2xl ${isPass ? 'active-pass' : isFail ? 'active-fail' : ''}`}>
+                                    <div className="flex gap-5 mb-8">
+                                        <span className="w-10 h-10 bg-slate-900 rounded-2xl flex items-center justify-center text-sm font-black text-orange-500 shrink-0 border border-white/10 shadow-inner">{idx + 1}</span>
+                                        <div className="space-y-3 flex-1">
+                                            <p className="text-[19px] font-black text-white leading-tight">{item.zh}</p>
+                                            <div className="space-y-2 opacity-90">
+                                                <p className="text-[14px] text-orange-400/90 font-bold italic leading-relaxed">{item.vi}</p>
+                                                <p className="text-[14px] text-blue-400/90 font-bold italic leading-relaxed">{item.id_lang}</p>
+                                            </div>
+                                        </div>
+                                    </div>
+                                    
+                                    <div className="grid grid-cols-2 gap-5 mb-6">
+                                        <button onClick={() => toggleCheck(item.id, 'PASS')} className={`flex flex-col items-center justify-center gap-1 py-4 rounded-[1.5rem] font-black transition-all border ${isPass ? 'bg-green-600 border-green-400 text-white shadow-lg scale-[1.03]' : 'bg-slate-950 border-white/5 text-zinc-600'}`}>
+                                            <Icon name="CheckCircle" size={24} /> 
+                                            <span className="text-[12px]">正常 PASS</span>
+                                            <span className="text-[9px] opacity-70">Bình thường/Normal</span>
+                                        </button>
+                                        <button onClick={() => toggleCheck(item.id, 'FAIL')} className={`flex flex-col items-center justify-center gap-1 py-4 rounded-[1.5rem] font-black transition-all border ${isFail ? 'bg-red-600 border-red-400 text-white shadow-lg scale-[1.03]' : 'bg-slate-950 border-white/5 text-zinc-600'}`}>
+                                            <Icon name="AlertTriangle" size={24} /> 
+                                            <span className="text-[12px]">異常 FAIL</span>
+                                            <span className="text-[9px] opacity-70">Bất thường/Masalah</span>
+                                        </button>
+                                    </div>
+
+                                    <div className={`relative group transition-opacity duration-300 ${isPass ? 'violator-disabled' : ''}`}>
+                                        <div className="flex items-center justify-between mb-2 ml-1">
+                                            <div className="flex flex-col">
+                                                <div className="flex items-center gap-2">
+                                                    <Icon name="UserX" size={14} className={isFail ? "text-red-500" : "text-slate-600"} />
+                                                    <span className={`text-[11px] font-black uppercase tracking-widest ${isFail ? "text-red-400" : "text-slate-600"}`}>
+                                                        違規人員 / Người vi phạm
+                                                    </span>
+                                                </div>
+                                                <span className="text-[9px] text-slate-500 font-bold ml-6 uppercase">Violator / Pelanggar</span>
+                                            </div>
+                                            {isPass && <span className="text-[9px] text-green-500/50 font-bold uppercase italic">Locked</span>}
+                                        </div>
+                                        <input 
+                                            type="text"
+                                            disabled={isPass}
+                                            placeholder={isPass ? "正常無需填寫 / OK" : "請輸入姓名 / Nhập tên / Masukkan nama"}
+                                            className={`w-full violator-input rounded-xl px-4 py-4 text-sm font-medium text-white shadow-inner ${isFail ? 'violator-error border-red-500/30' : isPass ? 'cursor-not-allowed opacity-50' : ''}`}
+                                            value={res.violator || ''}
+                                            onChange={(e) => handleViolatorChange(item.id, e.target.value)}
+                                        />
+                                    </div>
+                                </div>
+                            );
+                        })}
+                    </main>
+
+                    {/* Footer Submit */}
+                    <div className="fixed bottom-0 inset-x-0 p-6 glass-panel border-t border-white/10 shadow-[0_-15px_50px_rgba(0,0,0,0.8)] rounded-t-[2.5rem]">
+                        <button onClick={handleSubmit} disabled={isSubmitting || checkItems.length === 0} className="w-full bg-white text-slate-900 font-black py-6 rounded-[2rem] active:scale-95 transition-all flex flex-col items-center justify-center gap-1 disabled:opacity-20 disabled:grayscale hover:bg-slate-100 shadow-[0_10px_40px_rgba(255,255,255,0.1)]">
+                            <div className="flex items-center gap-4">
+                                {isSubmitting ? <Icon name="Loader2" className="animate-spin" size={28} /> : <Icon name="ShieldCheck" size={32} />}
+                                <span className="text-2xl tracking-tight uppercase">提交點檢結果</span>
+                            </div>
+                            <span className="text-[11px] font-bold uppercase text-slate-500 tracking-wider">
+                                Gửi kết quả / Kirim hasil inspeksi
+                            </span>
+                        </button>
+                    </div>
+
+                    {/* 最近提交紀錄 */}
+                    {history.length > 0 && (
+                        <section className="p-8 mt-12 space-y-10">
+                            <div className="flex items-center justify-between px-2">
+                                <h2 className="text-[12px] font-black text-zinc-500 uppercase tracking-[0.4em] flex items-center gap-3 italic">
+                                    <Icon name="Activity" size={18} className="text-orange-500" /> Recent Logs
+                                </h2>
+                                <span className="text-[9px] bg-zinc-800 text-zinc-400 px-4 py-1.5 rounded-full font-black border border-white/5 tracking-wider italic uppercase">{history.length} RECORDS</span>
+                            </div>
+                            <div className="space-y-5">
+                                {history.slice(0, 5).map(h => (
+                                    <div key={h.id} className="bg-zinc-900/60 p-6 rounded-[2rem] border border-white/5 flex justify-between items-center group shadow-sm hover:bg-zinc-900 transition-colors">
+                                        <div className="flex items-center gap-6">
+                                            <div className="w-14 h-14 bg-zinc-800 rounded-2xl flex items-center justify-center text-orange-500 border border-white/5 group-hover:scale-110 transition-all shadow-lg"><Icon name="ClipboardCheck" size={28} /></div>
+                                            <div>
+                                                <p className="font-black text-white text-lg leading-none tracking-tight">{h.inspector}</p>
+                                                <p className="text-slate-500 text-[11px] font-bold mt-3 tracking-wide">{h.dateString} {h.timeString}</p>
+                                            </div>
+                                        </div>
+                                        <div className="text-right shrink-0">
+                                            {Object.values(h.responses || {}).every(v => v.status === 'PASS') ? 
+                                                <div className="flex flex-col items-end">
+                                                    <div className="flex items-center gap-2 text-green-500 font-black text-[11px] px-4 py-2 bg-green-500/10 rounded-xl border border-green-500/20 shadow-inner uppercase tracking-wider">Normal <Icon name="Check" size={14} /></div>
+                                                    <span className="text-[8px] text-green-700 font-bold mt-1 uppercase">Bình thường</span>
+                                                </div> : 
+                                                <div className="flex flex-col items-end">
+                                                    <div className="flex items-center gap-2 text-red-500 font-black text-[11px] px-4 py-2 bg-red-500/10 rounded-xl border border-red-500/20 shadow-inner uppercase tracking-wider italic">Issue <Icon name="AlertTriangle" size={14} /></div>
+                                                    <span className="text-[8px] text-red-700 font-bold mt-1 uppercase">Bất thường</span>
+                                                </div>
+                                            }
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+                        </section>
+                    )}
+                    
+                    <div className="pt-14 text-center pb-24 text-[11px] text-slate-600 font-black uppercase tracking-[0.3em] leading-relaxed px-10">
+                        © 2025 群豐電線電纜 | 專業加工管理<br/>
+                        <span className="text-blue-500/30 tracking-[0.5em] italic leading-loose">
+                            QUALITY & SAFETY FIRST<br/>
+                            AN TOÀN LÀ TRÊN HẾT • UTAMAKAN KESELAMATAN
+                        </span>
+                    </div>
+                </div>
+            );
+        }
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
